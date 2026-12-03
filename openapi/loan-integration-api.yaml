@@ -1,0 +1,404 @@
+openapi: 3.1.0
+info:
+  title: PT XYZ Digital Lending Integration API
+  version: 1.0.0
+  description: >
+    Reference contract untuk loan origination dan disbursement.
+    HTTP 202 berarti diterima untuk asynchronous processing, bukan approval
+    atau konfirmasi dana telah dicairkan.
+servers:
+  - url: https://api.example.com/open-api/v1
+    description: Illustrative server; replace with approved environment URL.
+ 
+# Default for trusted partner server-to-server integration.
+# For mobile/public clients, use a separate security profile:
+# bearerAuth only, over TLS; never embed HMAC shared secrets in mobile binaries.
+security:
+  - bearerAuth: []
+    requestSignature: []
+    mutualTLS: []
+ 
+paths:
+  /loan-applications:
+    post:
+      operationId: submitLoanApplication
+      summary: Submit a loan application
+      description: >
+        Persist application and outbox event atomically, then return 202.
+        Does not approve the loan or initiate disbursement.
+      parameters:
+        - $ref: '#/components/parameters/ExternalId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/RequestTimestamp'
+        - $ref: '#/components/parameters/RequestNonce'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanApplicationRequest'
+      responses:
+        '202':
+          description: Application durably accepted for asynchronous processing.
+          headers:
+            Location:
+              description: Relative URL of the application status resource.
+              schema: { type: string }
+            X-Correlation-ID:
+              schema: { type: string, format: uuid }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitApplicationResponse'
+        '400':
+          description: Malformed request or invalid schema.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Missing or invalid authentication/signature.
+        '403':
+          description: Authenticated caller is not authorized.
+        '409':
+          description: Idempotency key reused with a different payload or conflicting request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Business validation failed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: Rate limit exceeded.
+        '500':
+          description: Internal error before durable acceptance.
+        '503':
+          description: Service temporarily unavailable before durable acceptance.
+ 
+  /loan-applications/{applicationId}:
+    get:
+      operationId: getLoanApplicationStatus
+      summary: Get loan application status
+      parameters:
+        - name: applicationId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Current application status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApplicationStatusResponse' }
+        '401': { description: Unauthorized. }
+        '403': { description: Caller cannot access this application. }
+        '404': { description: Application not found or not accessible. }
+        '429': { description: Rate limit exceeded. }
+ 
+  /loan-applications/{applicationId}/disbursements:
+    post:
+      operationId: requestDisbursement
+      summary: Request disbursement after approval
+      description: >
+        Authorized workflow/partner operation. Must verify APPROVED state,
+        disbursement eligibility, beneficiary validation and duplicate controls.
+      parameters:
+        - name: applicationId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - $ref: '#/components/parameters/ExternalId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/RequestTimestamp'
+        - $ref: '#/components/parameters/RequestNonce'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DisbursementRequest'
+      responses:
+        '202':
+          description: Disbursement request accepted for asynchronous processing.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmitDisbursementResponse' }
+        '400': { description: Malformed request. }
+        '401': { description: Unauthorized. }
+        '403': { description: Caller is not authorized to request disbursement. }
+        '404': { description: Application not found. }
+        '409': { description: Duplicate or conflicting disbursement request. }
+        '422': { description: Application is not approved or beneficiary validation failed. }
+        '503': { description: Service unavailable before durable acceptance. }
+ 
+  /disbursements/{disbursementId}:
+    get:
+      operationId: getDisbursementStatus
+      summary: Get disbursement status
+      parameters:
+        - name: disbursementId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Current disbursement status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DisbursementStatusResponse' }
+        '401': { description: Unauthorized. }
+        '403': { description: Caller cannot access this disbursement. }
+        '404': { description: Disbursement not found. }
+ 
+webhooks:
+  loanDisbursementStatusUpdated:
+    post:
+      operationId: receiveLoanDisbursementStatusUpdated
+      summary: Disbursement status event delivered to registered consumer
+      description: >
+        Consumer must verify event signature, deduplicate by eventId,
+        acknowledge promptly, and use status inquiry/reconciliation if events
+        are delayed or missing. Delivery is at-least-once; ordering is not guaranteed.
+      parameters:
+        - name: X-Event-Signature
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Event-Timestamp
+          in: header
+          required: true
+          schema: { type: string, format: date-time }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DisbursementWebhookEvent' }
+      responses:
+        '200':
+          description: Event acknowledged.
+        '400':
+          description: Invalid event payload.
+        '401':
+          description: Invalid event signature.
+ 
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    requestSignature:
+      type: apiKey
+      in: header
+      name: X-SIGNATURE
+      description: HMAC signature over the agreed canonical request representation.
+    mutualTLS:
+      type: mutualTLS
+ 
+  parameters:
+    ExternalId:
+      name: X-EXTERNAL-ID
+      in: header
+      required: true
+      description: >
+        Idempotency key scoped to authenticated partner and operation.
+        Same key plus same payload returns the original transaction result;
+        same key plus different payload returns 409.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+    CorrelationId:
+      name: X-Correlation-ID
+      in: header
+      required: false
+      schema:
+        type: string
+        format: uuid
+    RequestTimestamp:
+      name: X-TIMESTAMP
+      in: header
+      required: true
+      schema:
+        type: string
+        format: date-time
+    RequestNonce:
+      name: X-NONCE
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+ 
+  schemas:
+    LoanApplicationRequest:
+      type: object
+      additionalProperties: false
+      required: [partnerReferenceNo, productCode, requestedAmount, currency, tenorMonths, loanPurpose]
+      properties:
+        partnerReferenceNo:
+          type: string
+          minLength: 1
+          maxLength: 64
+        productCode:
+          type: string
+          minLength: 1
+          maxLength: 40
+        requestedAmount:
+          type: integer
+          minimum: 1
+          description: Nominal amount in whole rupiah for currency IDR.
+          examples: [25000000]
+        currency:
+          type: string
+          const: IDR
+        tenorMonths:
+          type: integer
+          minimum: 1
+          maximum: 360
+          description: Allowed tenor must be validated against current product configuration.
+        loanPurpose:
+          type: string
+          minLength: 3
+          maxLength: 250
+        customerId:
+          type: string
+          maxLength: 64
+          description: >
+            Optional partner reference only. Do not trust this value as proof
+            of customer identity; resolve customer from authenticated subject
+            and validate ownership on the server.
+    DisbursementRequest:
+      type: object
+      additionalProperties: false
+      required: [partnerReferenceNo, beneficiaryAccount]
+      properties:
+        partnerReferenceNo:
+          type: string
+          minLength: 1
+          maxLength: 64
+        beneficiaryAccount:
+          type: object
+          additionalProperties: false
+          required: [bankCode, accountNo]
+          properties:
+            bankCode:
+              type: string
+              minLength: 3
+              maxLength: 11
+            accountNo:
+              type: string
+              minLength: 5
+              maxLength: 34
+            accountName:
+              type: string
+              maxLength: 140
+              description: Display/reference only; must not be treated as proof of account ownership.
+        amount:
+          type: integer
+          minimum: 1
+          description: If omitted, derive the approved net disbursement amount from the loan record.
+    SubmitApplicationResponse:
+      type: object
+      required: [applicationId, status, submittedAt, correlationId]
+      properties:
+        responseCode:
+          type: string
+          examples: ['2020000']
+        responseMessage:
+          type: string
+          examples: ['Application accepted for processing']
+        applicationId:
+          type: string
+        partnerReferenceNo:
+          type: string
+        status:
+          type: string
+          const: SUBMITTED
+        statusUrl:
+          type: string
+        submittedAt:
+          type: string
+          format: date-time
+        correlationId:
+          type: string
+          format: uuid
+    ApplicationStatusResponse:
+      type: object
+      required: [applicationId, status, lastUpdatedAt]
+      properties:
+        applicationId: { type: string }
+        status:
+          type: string
+          enum: [SUBMITTED, PROCESSING, IN_REVIEW, NEED_INFORMATION, APPROVED, REJECTED, CANCELLED, FAILED]
+        statusDescription: { type: string }
+        lastUpdatedAt: { type: string, format: date-time }
+        correlationId: { type: string, format: uuid }
+    SubmitDisbursementResponse:
+      type: object
+      required: [disbursementId, applicationId, status, acceptedAt]
+      properties:
+        responseCode: { type: string, examples: ['2020000'] }
+        responseMessage: { type: string }
+        disbursementId: { type: string }
+        applicationId: { type: string }
+        partnerReferenceNo: { type: string }
+        status:
+          type: string
+          const: ACCEPTED
+        statusUrl: { type: string }
+        acceptedAt: { type: string, format: date-time }
+        correlationId: { type: string, format: uuid }
+    DisbursementStatusResponse:
+      type: object
+      required: [disbursementId, status, lastUpdatedAt]
+      properties:
+        disbursementId: { type: string }
+        status:
+          type: string
+          enum: [ACCEPTED, PROCESSING, UNKNOWN, DISBURSED, REJECTED, FAILED, REVERSED, RECONCILIATION_REQUIRED]
+        coreBankingReference: { type: string }
+        loanAccountNo:
+          type: string
+          description: Sensitive field; return only to authorized consumers and mask where appropriate.
+        settledAt: { type: string, format: date-time }
+        lastUpdatedAt: { type: string, format: date-time }
+        correlationId: { type: string, format: uuid }
+    DisbursementWebhookEvent:
+      type: object
+      required: [eventId, eventType, eventTimestamp, disbursementId, status]
+      properties:
+        eventId:
+          type: string
+          description: Unique event identifier used for consumer deduplication.
+        eventType:
+          type: string
+          const: loan.disbursement.status.updated
+        eventTimestamp: { type: string, format: date-time }
+        disbursementId: { type: string }
+        applicationId: { type: string }
+        partnerReferenceNo: { type: string }
+        status:
+          type: string
+          enum: [PROCESSING, UNKNOWN, DISBURSED, REJECTED, FAILED, REVERSED, RECONCILIATION_REQUIRED]
+        coreBankingReference: { type: string }
+        settledAt: { type: string, format: date-time }
+    ErrorResponse:
+      type: object
+      required: [responseCode, responseMessage, correlationId]
+      properties:
+        responseCode: { type: string }
+        responseMessage: { type: string }
+        traceId: { type: string }
+        correlationId: { type: string, format: uuid }
+        details:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              reason: { type: string }
